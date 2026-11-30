@@ -28,15 +28,21 @@ public sealed class GroupNode<TItem, TParameter> where TParameter : struct, Enum
     /// </summary>
     public IReadOnlyList<TItem> Items { get; }
 
+    /// <summary>
+    /// Gets the complete item count for this group, including nested groups and items outside the visible page.
+    /// </summary>
+    public int TotalItemCount { get; }
+
     internal GroupNode(
         TParameter parameter,
         object? value,
         IReadOnlyList<GroupNode<TItem, TParameter>>? children = null,
-        IReadOnlyList<TItem>? items = null)
+        IReadOnlyList<TItem>? items = null, int? totalItemCount = null)
     {
         Parameter = parameter;
         Value = value;
         Children = children ?? Array.Empty<GroupNode<TItem, TParameter>>();
         Items = items ?? Array.Empty<TItem>();
+        TotalItemCount = totalItemCount ?? (Items.Count + Children.Sum(child => child.TotalItemCount));
     }
 }

@@ -37,7 +37,12 @@ public class GroupRule<TParameter> : INotifyPropertyChanged where TParameter : s
     public event PropertyChangedEventHandler? PropertyChanged;
 
     /// <summary>
-    /// Initializes a rule with its default enum value.
+    /// Creates a shallow copy of this grouping rule, preserving its runtime type.
+    /// </summary>
+    public virtual GroupRule<TParameter> Clone() => (GroupRule<TParameter>)MemberwiseClone();
+
+    /// <summary>
+    /// Initializes an empty grouping rule for XAML and derived-rule construction.
     /// </summary>
     public GroupRule() { }
 
