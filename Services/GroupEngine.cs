@@ -25,31 +25,16 @@ public static class GroupEngine
     public static IReadOnlyList<GroupNode<TItem, TParameter>> Group<TItem, TParameter>(
         this IEnumerable<TItem> source,
         IEnumerable<GroupRule<TParameter>>? rules,
-        Func<TItem, TParameter, object?> keySelector, CancellationToken cancellationToken = default) where TParameter : struct, Enum
+        Func<TItem, TParameter, object?> keySelector,
+        CancellationToken cancellationToken = default)
+        where TParameter : struct, Enum
     {
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(keySelector);
 
-        GroupRule<TParameter>[] configuredRules = rules?.ToArray() ?? [];
+        GroupRule<TParameter>[] orderedRules = NormalizeRules(rules, nameof(rules));
 
-        if (configuredRules.Length == 0) return Array.Empty<GroupNode<TItem, TParameter>>();
-
-        HashSet<TParameter> usedParameters = [];
-
-        foreach (GroupRule<TParameter> rule in configuredRules)
-        {
-            ArgumentNullException.ThrowIfNull(rule);
-
-            if (!usedParameters.Add(rule.GroupParametr)) throw new ArgumentException($"Grouping parameter '{rule.GroupParametr}' cannot be repeated.", nameof(rules));
-        }
-
-        GroupRule<TParameter>[] orderedRules = configuredRules
-            .Select((rule, index) => new { Rule = rule, Index = index })
-            .OrderBy(entry => entry.Rule.LevelIndex.HasValue ? 0 : 1)
-            .ThenBy(entry => entry.Rule.LevelIndex)
-            .ThenBy(entry => entry.Index)
-            .Select(entry => entry.Rule)
-            .ToArray();
+        if (orderedRules.Length == 0) return Array.Empty<GroupNode<TItem, TParameter>>();
 
         return source.ToList().Build(orderedRules, keySelector, 0, cancellationToken);
     }
@@ -62,6 +47,7 @@ public static class GroupEngine
     /// <param name="rules">The grouping rules.</param>
     /// <param name="keySelector">Extracts the grouping key for an item.</param>
     /// <param name="cancellationToken">Cancels projection when the view changes.</param>
+    /// <exception cref="ArgumentException">A grouping parameter is repeated.</exception>
     public static IReadOnlyList<GroupNode<TItem, TParameter>> GroupVisible<TItem, TParameter>(
         this IEnumerable<TItem> visibleSource,
         IReadOnlyList<GroupNode<TItem, TParameter>> completeGroups,
@@ -74,27 +60,36 @@ public static class GroupEngine
         ArgumentNullException.ThrowIfNull(completeGroups);
         ArgumentNullException.ThrowIfNull(keySelector);
 
-        GroupRule<TParameter>[] ordered = (rules ?? Array.Empty<GroupRule<TParameter>>())
-            .Select((rule, index) => new { Rule = rule, Index = index })
-            .OrderBy(x => x.Rule.LevelIndex.HasValue ? 0 : 1)
-            .ThenBy(x => x.Rule.LevelIndex)
-            .ThenBy(x => x.Index)
-            .Select(x => x.Rule).ToArray();
+        GroupRule<TParameter>[] ordered = NormalizeRules(rules, nameof(rules));
 
-        return ordered.Length == 0 
+        return ordered.Length == 0
             ? Array.Empty<GroupNode<TItem, TParameter>>()
             : BuildVisible(visibleSource.ToList(), completeGroups, ordered, keySelector, 0, cancellationToken);
     }
 
     private static IReadOnlyList<GroupNode<TItem, TParameter>> BuildVisible<TItem, TParameter>(
-        IReadOnlyList<TItem> items, IReadOnlyList<GroupNode<TItem, TParameter>> fullNodes,
-        IReadOnlyList<GroupRule<TParameter>> rules, Func<TItem, TParameter, object?> keySelector,
-        int level, CancellationToken cancellationToken) where TParameter : struct, Enum
+        IReadOnlyList<TItem> items,
+        IReadOnlyList<GroupNode<TItem, TParameter>> fullNodes,
+        IReadOnlyList<GroupRule<TParameter>> rules,
+        Func<TItem, TParameter, object?> keySelector,
+        int level,
+        CancellationToken cancellationToken)
+        where TParameter : struct, Enum
     {
         TParameter parameter = rules[level].GroupParametr;
         List<GroupBucket<TItem>> buckets = [];
         Dictionary<object, GroupBucket<TItem>> byKey = [];
         GroupBucket<TItem>? nullBucket = null;
+        Dictionary<object, GroupNode<TItem, TParameter>> fullNodesByKey = [];
+        GroupNode<TItem, TParameter>? fullNullNode = null;
+
+        foreach (GroupNode<TItem, TParameter> fullNode in fullNodes)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (fullNode.Value is null) fullNullNode ??= fullNode;
+            else fullNodesByKey.TryAdd(fullNode.Value, fullNode);
+        }
 
         foreach (TItem item in items)
         {
@@ -111,12 +106,14 @@ public static class GroupEngine
                 {
                     bucket = new GroupBucket<TItem>(null);
                     nullBucket = bucket;
+
                     buckets.Add(bucket);
                 }
             }
             else if (!byKey.TryGetValue(key, out bucket))
             {
                 bucket = new GroupBucket<TItem>(key);
+
                 byKey.Add(key, bucket);
                 buckets.Add(bucket);
             }
@@ -130,13 +127,25 @@ public static class GroupEngine
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            GroupNode<TItem, TParameter>? full = fullNodes.FirstOrDefault(node => Equals(node.Value, bucket.Key));
+            GroupNode<TItem, TParameter>? full = bucket.Key is null ? fullNullNode : fullNodesByKey.GetValueOrDefault(bucket.Key);
 
             if (level == rules.Count - 1)
-                result.Add(new GroupNode<TItem, TParameter>(parameter, bucket.Key, items: bucket.Items, totalItemCount: full?.TotalItemCount ?? bucket.Items.Count));
+                result.Add(new GroupNode<TItem, TParameter>(
+                    parameter, 
+                    bucket.Key, 
+                    items: bucket.Items,
+                    totalItemCount: full?.TotalItemCount ?? bucket.Items.Count));
             else
-                result.Add(new GroupNode<TItem, TParameter>(parameter, bucket.Key,
-                    children: BuildVisible(bucket.Items, full?.Children ?? Array.Empty<GroupNode<TItem, TParameter>>(), rules, keySelector, level + 1, cancellationToken),
+                result.Add(new GroupNode<TItem, TParameter>(
+                    parameter, 
+                    bucket.Key,
+                    children: BuildVisible(
+                        bucket.Items,
+                        full?.Children ?? Array.Empty<GroupNode<TItem, TParameter>>(),
+                        rules, 
+                        keySelector, 
+                        level + 1, 
+                        cancellationToken),
                     totalItemCount: full?.TotalItemCount ?? bucket.Items.Count));
         }
 
@@ -147,6 +156,11 @@ public static class GroupEngine
     /// Builds a count-only group hierarchy. Unlike <see cref="Group{TItem, TParameter}(IEnumerable{TItem}, IEnumerable{GroupRule{TParameter}}, Func{TItem, TParameter, object?}, CancellationToken)"/>,
     /// this method does not retain item references in each leaf group and is intended for large list controls.
     /// </summary>
+    /// <param name="source">The full filtered sequence.</param>
+    /// <param name="rules">The grouping rules.</param>
+    /// <param name="keySelector">Returns a key for an item and grouping parameter.</param>
+    /// <param name="cancellationToken">Cancels the count calculation.</param>
+    /// <returns>A hierarchy containing group counts but no item references.</returns>
     public static IReadOnlyList<GroupNode<TItem, TParameter>> GroupCounts<TItem, TParameter>(
         this IEnumerable<TItem> source,
         IEnumerable<GroupRule<TParameter>>? rules,
@@ -157,26 +171,9 @@ public static class GroupEngine
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(keySelector);
 
-        GroupRule<TParameter>[] configured = rules?.ToArray() ?? [];
+        GroupRule<TParameter>[] ordered = NormalizeRules(rules, nameof(rules));
 
-        if (configured.Length == 0) return Array.Empty<GroupNode<TItem, TParameter>>();
-
-        HashSet<TParameter> seenParameters = [];
-
-        foreach (GroupRule<TParameter> rule in configured)
-        {
-            ArgumentNullException.ThrowIfNull(rule);
-
-            if (!seenParameters.Add(rule.GroupParametr)) throw new ArgumentException($"Grouping parameter '{rule.GroupParametr}' cannot be repeated.", nameof(rules));
-        }
-
-        GroupRule<TParameter>[] ordered = configured
-            .Select((rule, index) => new { Rule = rule, Index = index })
-            .OrderBy(item => item.Rule.LevelIndex.HasValue ? 0 : 1)
-            .ThenBy(item => item.Rule.LevelIndex)
-            .ThenBy(item => item.Index)
-            .Select(item => item.Rule)
-            .ToArray();
+        if (ordered.Length == 0) return Array.Empty<GroupNode<TItem, TParameter>>();
 
         CountNode root = new(null);
         int scanned = 0;
@@ -191,7 +188,6 @@ public static class GroupEngine
             {
                 object? key = keySelector(item, ordered[level].GroupParametr);
                 parent = parent.GetOrAdd(key);
-
                 parent.Count++;
             }
         }
@@ -199,6 +195,31 @@ public static class GroupEngine
         cancellationToken.ThrowIfCancellationRequested();
 
         return FreezeCountNodes<TItem, TParameter>(root.Children, ordered, 0);
+    }
+
+    private static GroupRule<TParameter>[] NormalizeRules<TParameter>(
+        IEnumerable<GroupRule<TParameter>>? rules,
+        string parameterName)
+        where TParameter : struct, Enum
+    {
+        GroupRule<TParameter>[] configured = rules?.ToArray() ?? [];
+        HashSet<TParameter> usedParameters = [];
+
+        foreach (GroupRule<TParameter> rule in configured)
+        {
+            ArgumentNullException.ThrowIfNull(rule, parameterName);
+
+            if (!usedParameters.Add(rule.GroupParametr))
+                throw new ArgumentException($"Grouping parameter '{rule.GroupParametr}' cannot be repeated.", parameterName);
+        }
+
+        return configured
+            .Select((rule, index) => new { Rule = rule, Index = index })
+            .OrderBy(item => item.Rule.LevelIndex.HasValue ? 0 : 1)
+            .ThenBy(item => item.Rule.LevelIndex)
+            .ThenBy(item => item.Index)
+            .Select(item => item.Rule)
+            .ToArray();
     }
 
     private static IReadOnlyList<GroupNode<TItem, TParameter>> FreezeCountNodes<TItem, TParameter>(
@@ -225,6 +246,12 @@ public static class GroupEngine
     /// <summary>
     /// Groups a sequence using enum parameters without creating rule objects.
     /// </summary>
+    /// <typeparam name="TItem">The item type.</typeparam>
+    /// <typeparam name="TParameter">The enum identifying groupable properties.</typeparam>
+    /// <param name="source">Items to group.</param>
+    /// <param name="parameters">Grouping parameters in declaration order.</param>
+    /// <param name="keySelector">Returns the key for an item and parameter.</param>
+    /// <returns>The resulting grouping hierarchy.</returns>
     public static IReadOnlyList<GroupNode<TItem, TParameter>> Group<TItem, TParameter>(
         this IEnumerable<TItem> source,
         IEnumerable<TParameter> parameters,
@@ -240,8 +267,9 @@ public static class GroupEngine
         this IReadOnlyList<TItem> items,
         IReadOnlyList<GroupRule<TParameter>> rules,
         Func<TItem, TParameter, object?> keySelector,
-        int level, 
-        CancellationToken cancellationToken) where TParameter : struct, Enum
+        int level,
+        CancellationToken cancellationToken)
+        where TParameter : struct, Enum
     {
         TParameter parameter = rules[level].GroupParametr;
         List<GroupBucket<TItem>> buckets = [];
@@ -280,7 +308,11 @@ public static class GroupEngine
 
         return buckets.Select(bucket => level == rules.Count - 1
                 ? new GroupNode<TItem, TParameter>(parameter, bucket.Key, items: bucket.Items, totalItemCount: bucket.Items.Count)
-                : new GroupNode<TItem, TParameter>(parameter, bucket.Key, children: bucket.Items.Build(rules, keySelector, level + 1, cancellationToken), totalItemCount: bucket.Items.Count))
+                : new GroupNode<TItem, TParameter>(
+                    parameter, 
+                    bucket.Key,
+                    children: bucket.Items.Build(rules, keySelector, level + 1, cancellationToken),
+                    totalItemCount: bucket.Items.Count))
             .ToList();
     }
 }
